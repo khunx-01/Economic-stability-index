@@ -1,15 +1,4 @@
-"""Economic Stability Index (ESI) dashboard.
 
-Run locally:  streamlit run app.py
-Expects "Cleaned Data for Training ALL.csv" next to this file (tab- or comma-separated,
-one row per country and year), or lets you upload it from the sidebar.
-The older World Bank wide format (Country Name, Series Name, one column per year) also works.
-
-"Add a country" in the sidebar takes a file with only the new country's rows. By default every
-model is retrained with it; "Score only" rates it with the existing scaling, cut-offs and models.
-Uploads last for the browser session. To keep them, download the combined CSV from the
-"New country" page and replace the project CSV in the repository with it.
-"""
 import glob
 import html
 import os
