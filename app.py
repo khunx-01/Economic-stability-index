@@ -4,6 +4,11 @@ Run locally:  streamlit run app.py
 Expects "Cleaned Data for Training ALL.csv" next to this file (tab- or comma-separated,
 one row per country and year), or lets you upload it from the sidebar.
 The older World Bank wide format (Country Name, Series Name, one column per year) also works.
+
+"Add a country" in the sidebar takes a file with only the new country's rows. By default every
+model is retrained with it; "Score only" rates it with the existing scaling, cut-offs and models.
+Uploads last for the browser session. To keep them, download the combined CSV from the
+"New country" page and replace the project CSV in the repository with it.
 """
 import glob
 import html
@@ -95,9 +100,23 @@ CRISES = [(2008, 2009, "Global Financial Crisis"), (2020, 2020, "COVID-19")]
 # ----------------------------------------------------------------------------
 # Data pipeline (mirrors the notebook)
 # ----------------------------------------------------------------------------
+def read_table(source):
+    """Read a tab- or comma-separated file (path or uploaded file)."""
+    if hasattr(source, "read"):
+        source.seek(0)
+        head = source.readline()
+        source.seek(0)
+    else:
+        with open(source, "rb") as fh:
+            head = fh.readline()
+    tab = (b"\t" if isinstance(head, bytes) else "\t") in head
+    # sep=None can misread tab files here, because the column names themselves contain commas
+    return pd.read_csv(source, sep="\t" if tab else None, engine="python")
+
+
 @st.cache_data(show_spinner="Loading data…")
 def read_default_csv(path):
-    return pd.read_csv(path, sep=None, engine="python")  # detects tab or comma
+    return read_table(path)
 
 
 def from_wide(raw: pd.DataFrame) -> pd.DataFrame:
@@ -132,19 +151,29 @@ def from_table(raw: pd.DataFrame) -> pd.DataFrame:
     return panel.drop_duplicates(["Country Name", "Year"])
 
 
-@st.cache_data(show_spinner="Preparing data…")
-def prepare(raw: pd.DataFrame) -> pd.DataFrame:
-    """Country-year panel: interpolate gaps within each country and compute volatility features."""
+def load_panel(raw: pd.DataFrame) -> pd.DataFrame:
+    """Either file format -> country-year rows, gaps not yet filled."""
     raw = raw.copy()
     raw.columns = [str(c).strip() for c in raw.columns]
     panel = from_wide(raw) if "Series Name" in raw.columns else from_table(raw)
+    panel = panel.dropna(subset=["Country Name"]).copy()
+    panel["Country Name"] = panel["Country Name"].astype(str).str.strip()
+    return panel[["Country Name", "Year"] + list(SERIES)]
+
+
+def engineer(panel: pd.DataFrame, fill: pd.Series = None) -> pd.DataFrame:
+    """Interpolate gaps within each country and compute volatility features.
+
+    fill: values for an indicator a country never reports (default: medians of this panel).
+    """
     panel = panel.sort_values(["Country Name", "Year"]).reset_index(drop=True)
 
     base = list(SERIES)
     # Fill gaps inside each country only (never across countries)
     panel[base] = panel.groupby("Country Name")[base].transform(
         lambda s: s.interpolate(method="linear", limit_direction="both"))
-    panel[base] = panel[base].fillna(panel[base].median())  # indicator missing for a whole country
+    # indicator missing for a whole country
+    panel[base] = panel[base].fillna(panel[base].median() if fill is None else fill)
 
     g = panel.groupby("Country Name")
     for name, col in VOLATILITY.items():
@@ -152,16 +181,62 @@ def prepare(raw: pd.DataFrame) -> pd.DataFrame:
     return panel[["Country Name", "Year"] + FEATS]
 
 
+@st.cache_data(show_spinner="Preparing data…")
+def prepare(raw: pd.DataFrame) -> pd.DataFrame:
+    return engineer(load_panel(raw))
+
+
+def read_new_countries(files, existing):
+    """Read the "Add a country" files. Returns (rows, notes); countries already in the data are skipped."""
+    known = {str(c).strip().casefold() for c in existing}
+    pieces, notes = [], []
+    for f in files:
+        try:
+            part = load_panel(read_table(f))
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"{f.name}: could not be read ({e})")
+            continue
+        for name, rows in part.groupby("Country Name"):
+            if name.casefold() in known:
+                notes.append(f"{name}: already in the data, so it was skipped.")
+            elif rows[list(SERIES)].isna().all().all():
+                notes.append(f"{name}: no numeric indicator values, so it was skipped.")
+            else:
+                known.add(name.casefold())
+                pieces.append(rows)
+                empty = [c for c in SERIES if rows[c].isna().all()]
+                if empty:
+                    notes.append(f"{name}: no values for {', '.join(empty)}; "
+                                 "the median of the existing data is used instead.")
+                if len(rows) < 3:
+                    notes.append(f"{name}: only {len(rows)} year(s), so its volatility and forecast are weak.")
+    new = pd.concat(pieces, ignore_index=True) if pieces else None
+    return new, notes
+
+
+def combined_csv(base_raw: pd.DataFrame, new_panel: pd.DataFrame) -> bytes:
+    """Project file plus the new rows, comma-separated, ready to replace the CSV in the repository."""
+    base = base_raw.copy()
+    base.columns = [str(c).strip() for c in base.columns]
+    year_col = next(c for c in base.columns if c.lower() == "year")
+    names = {k: (v if v in base.columns else k) for k, v in SERIES.items()}
+    rows = new_panel.rename(columns={"Year": year_col, **names})
+    out = pd.concat([base, rows.reindex(columns=base.columns)], ignore_index=True)
+    return out.to_csv(index=False).encode()
+
+
 @st.cache_data(show_spinner="Building index…")
-def build_index(panel: pd.DataFrame, train_end: int, strict: bool, weights: tuple):
+def build_index(panel: pd.DataFrame, train_end: int, strict: bool, weights: tuple, reference: tuple):
     """Scale, compute ESI, create categories and the next-year target.
 
     strict=True fits the scaler and the tercile cut-offs on training years only
     (no future information leaks into the test years).
     weights are the signed ESI weights, in FEATS order.
+    reference marks the rows allowed to set the scaling range and cut-offs.
     """
     df = panel.copy()
-    fit_idx = df.index[df["Year"] <= train_end] if strict else df.index
+    ref = np.array(reference, dtype=bool)
+    fit_idx = df.index[ref & (df["Year"] <= train_end).to_numpy()] if strict else df.index[ref]
     scaler = MinMaxScaler().fit(df.loc[fit_idx, FEATS])
     scaled = pd.DataFrame(scaler.transform(df[FEATS]), columns=FEATS, index=df.index)
 
@@ -214,11 +289,12 @@ def final_forest(X, y):
 
 
 @st.cache_data(show_spinner="Clustering…")
-def cluster(scaled: pd.DataFrame, k: int):
-    km = KMeans(n_clusters=k, random_state=42, n_init=10).fit(scaled)
-    sil = silhouette_score(scaled, km.labels_, sample_size=min(3000, len(scaled)), random_state=42)
-    xy = PCA(n_components=2, random_state=42).fit_transform(scaled)
-    return km.labels_, sil, xy
+def cluster(scaled: pd.DataFrame, k: int, reference: tuple):
+    fit = scaled[np.array(reference, dtype=bool)]
+    km = KMeans(n_clusters=k, random_state=42, n_init=10).fit(fit)
+    sil = silhouette_score(fit, km.labels_, sample_size=min(3000, len(fit)), random_state=42)
+    pca = PCA(n_components=2, random_state=42).fit(fit)
+    return km.predict(scaled), sil, pca.transform(scaled)
 
 
 def category_of(esi, cuts):
@@ -229,11 +305,11 @@ def category_of(esi, cuts):
 # Sidebar
 # ----------------------------------------------------------------------------
 st.sidebar.title("📊 ESI Dashboard")
-upload = st.sidebar.file_uploader("Upload data (optional)", type="csv",
+upload = st.sidebar.file_uploader("Replace the whole dataset (optional)", type="csv",
                                   help="One row per country and year, with the six indicator columns. "
                                        "Tab- or comma-separated.")
 if upload is not None:
-    raw = pd.read_csv(upload, sep=None, engine="python")
+    raw = read_table(upload)
 elif DEFAULT_CSV is not None:
     raw = read_default_csv(DEFAULT_CSV)
 else:
@@ -247,8 +323,38 @@ except Exception as e:  # noqa: BLE001
     st.error(f"Could not read the dataset: {e}")
     st.stop()
 
+by0, by1 = int(panel["Year"].min()), int(panel["Year"].max())  # years of the existing data
+default_end = 2018 if by0 + 3 <= 2018 <= by1 - 2 else max(by0 + 3, by1 - 6)
+
+st.sidebar.markdown("**Add a country**")
+new_files = st.sidebar.file_uploader("New country data (CSV)", type="csv", accept_multiple_files=True,
+                                     help="Only the new country's rows: Country Name, year and the six indicators.")
+template = pd.DataFrame(columns=["Country Name", "Country Code", "year"] + list(SERIES.values()))
+st.sidebar.download_button("Download blank template", template.to_csv(index=False).encode(),
+                           "new_country_template.csv", "text/csv")
+score_only = st.sidebar.toggle("Score only (don't retrain)", value=False,
+                               help="Off: the new country is used for scaling, cut-offs and model training. "
+                                    "On: it is rated with the existing ones and other countries' results stay the same.")
+
+base_panel, new_panel, new_countries = panel, None, []
+if new_files:
+    new_rows, notes = read_new_countries(new_files, base_panel["Country Name"].unique())
+    for note in notes:
+        st.sidebar.warning(note)
+    if new_rows is not None:
+        medians = base_panel[list(SERIES)].median()
+        new_panel = engineer(new_rows, fill=medians)
+        new_countries = sorted(new_panel["Country Name"].unique())
+        if score_only:
+            panel = pd.concat([base_panel, new_panel], ignore_index=True)
+        else:  # same processing as if the rows were already in the project CSV
+            panel = engineer(pd.concat([load_panel(raw), new_rows], ignore_index=True))
+            new_panel = panel[panel["Country Name"].isin(new_countries)]
+        st.sidebar.success(f"Added: {', '.join(new_countries)} "
+                           f"({'scored only' if score_only else 'used for training'})")
 y0, y1 = int(panel["Year"].min()), int(panel["Year"].max())
-default_end = 2018 if y0 + 3 <= 2018 <= y1 - 2 else max(y0 + 3, y1 - 6)
+# Rows that may influence scaling, cut-offs, models and global averages
+is_ref = ~panel["Country Name"].isin(new_countries) if score_only else pd.Series(True, index=panel.index)
 
 PAGES = {
     "🏠 Overview": "Overview", "🌍 Country explorer": "Country explorer",
@@ -256,6 +362,10 @@ PAGES = {
     "🤖 Model performance": "Model performance", "🔁 Country backtest": "Country backtest",
     "🔮 Forecast & what-if": "Forecast & what-if", "🧩 Clusters": "Clusters", "📘 Methodology": "Methodology",
 }
+if new_countries:
+    PAGES["🆕 New country"] = "New country"
+elif st.session_state.get("page_choice") == "🆕 New country":
+    st.session_state["page_choice"] = "🏠 Overview"
 
 
 def go_to(label):
@@ -264,7 +374,7 @@ def go_to(label):
 
 page = PAGES[st.sidebar.radio("Page", list(PAGES), key="page_choice")]
 st.sidebar.markdown("**Settings**")
-train_end = st.sidebar.slider("Last training year", y0 + 3, y1 - 2, default_end,
+train_end = st.sidebar.slider("Last training year", by0 + 3, by1 - 2, default_end,
                               help="Years after this are used for testing.")
 strict = st.sidebar.toggle("Leakage-free scaling & cut-offs", value=True,
                            help="On: scaler and tercile cut-offs are fitted on training years only. "
@@ -289,8 +399,9 @@ if custom_w:
     st.sidebar.warning("Custom weights are active.")
 
 df, scaled, contrib, scaler, cuts = build_index(panel, train_end, strict,
-                                                tuple(active_w[f] for f in FEATS))
-labeled = df["Next Category"].notna()
+                                                tuple(active_w[f] for f in FEATS), tuple(is_ref))
+ref = df[is_ref]
+labeled = df["Next Category"].notna() & is_ref
 tr = labeled & (df["Year"] <= train_end)
 te = labeled & (df["Year"] > train_end)
 
@@ -347,11 +458,15 @@ if page == "Overview":
                                 default="ESI score") or "ESI score"
     d = df[df["Year"] == yr]
     prev = df[df["Year"] == yr - 1]
+    ref_now, ref_prev = ref[ref["Year"] == yr], ref[ref["Year"] == yr - 1]
+    if d.empty:
+        st.info("No data for that year.")
+        st.stop()
 
     best, worst = d.loc[d["ESI"].idxmax()], d.loc[d["ESI"].idxmin()]
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric(f"Average ESI, {yr}", f"{d['ESI'].mean():.3f}",
-              f"{d['ESI'].mean() - prev['ESI'].mean():+.3f} vs {yr - 1}" if len(prev) else None)
+    k1.metric(f"Average ESI, {yr}", f"{ref_now['ESI'].mean():.3f}",
+              f"{ref_now['ESI'].mean() - ref_prev['ESI'].mean():+.3f} vs {yr - 1}" if len(ref_prev) else None)
     k2.metric("Most stable", best["Country Name"], f"ESI {best['ESI']:.2f}", delta_arrow="off")
     k3.metric("Least stable", worst["Country Name"], f"ESI {worst['ESI']:.2f}", delta_color="inverse", delta_arrow="off")
     k4.metric("Rated Stable", f"{(d['Category'] == 'Stable').sum()} of {len(d)}")
@@ -393,7 +508,7 @@ if page == "Overview":
     else:
         st.info("Pick a later year to see how countries moved.")
 
-    avg = df.groupby("Year")["ESI"].mean().reset_index()
+    avg = ref.groupby("Year")["ESI"].mean().reset_index()
     fig = style_cat(px.line(avg, x="Year", y="ESI", markers=True, title="Average ESI across all countries"))
     for s0, e0, label in CRISES:
         if s0 <= y1 and e0 >= y0:
@@ -438,7 +553,8 @@ elif page == "Country report card":
     header("Country report card", "One economy at a glance: where it stands, what drives it and what comes next.")
     countries = sorted(df["Country Name"].unique())
     r1, r2, r3 = st.columns(3)
-    country = r1.selectbox("Country", countries)
+    country = r1.selectbox("Country", countries,
+                           index=countries.index(new_countries[0]) if new_countries else 0)
     other = r2.selectbox("Compare with (optional)", ["None"] + [c for c in countries if c != country])
     yr = r3.slider("Year", y0, y1, y1)
 
@@ -461,7 +577,8 @@ elif page == "Country report card":
 
     left, right = st.columns(2)
     theta = FEATS + [FEATS[0]]
-    med = scaled.loc[year_df.index, FEATS].median().tolist()
+    peers = year_df[is_ref.loc[year_df.index]]
+    med = scaled.loc[peers.index, FEATS].median().tolist()
     mine = scaled.loc[row.name, FEATS].tolist()
     radar = go.Figure()
     radar.add_trace(go.Scatterpolar(r=med + [med[0]], theta=theta, name="Global median", fill="toself",
@@ -490,7 +607,7 @@ elif page == "Country report card":
     pieces = [d[["Year", "ESI"]].assign(Series=country)]
     if other != "None":
         pieces.append(df[df["Country Name"] == other][["Year", "ESI"]].assign(Series=other))
-    pieces.append(df.groupby("Year")["ESI"].mean().reset_index().assign(Series="Global average"))
+    pieces.append(ref.groupby("Year")["ESI"].mean().reset_index().assign(Series="Global average"))
     fig = px.line(pd.concat(pieces), x="Year", y="ESI", color="Series", markers=True, title="ESI over time")
     fig.add_vline(x=yr, line_dash="dash", line_color="grey")
     st.plotly_chart(style_cat(fig), width="stretch")
@@ -509,7 +626,7 @@ elif page == "Country report card":
 
     with st.expander("Raw indicator values"):
         raw_tbl = pd.DataFrame({"Indicator": FEATS, country: row[FEATS].astype(float).round(2).values,
-                                "Global median": year_df[FEATS].median().round(2).values})
+                                "Global median": peers[FEATS].median().round(2).values})
         st.dataframe(raw_tbl, width="stretch", hide_index=True)
 
 elif page == "Rankings & crises":
@@ -532,8 +649,8 @@ elif page == "Rankings & crises":
     st.subheader("Global stability through the crises")
     extra = st.multiselect("Compare with countries", sorted(df["Country Name"].unique()),
                            default=["Pakistan"] if "Pakistan" in set(df["Country Name"]) else [])
-    glob = df.groupby("Year")["ESI"].mean().reset_index().assign(Series="Global average")
-    pieces = [glob] + [df[df["Country Name"] == c][["Year", "ESI"]].assign(Series=c) for c in extra]
+    overall = ref.groupby("Year")["ESI"].mean().reset_index().assign(Series="Global average")
+    pieces = [overall] + [df[df["Country Name"] == c][["Year", "ESI"]].assign(Series=c) for c in extra]
     fig = px.line(pd.concat(pieces), x="Year", y="ESI", color="Series", markers=True)
     for s, e, label in CRISES:
         if s <= y1 and e >= y0:
@@ -579,7 +696,8 @@ elif page == "Model performance":
     c2.plotly_chart(style_cat(fig), width="stretch")
 
     rf = res["Random Forest"]["model"]
-    perm = perm_importance(rf, scaled[te], y_te, (train_end, strict, tuple(active_w.values())))
+    perm = perm_importance(rf, scaled[te], y_te, (train_end, strict, tuple(active_w.values()), score_only,
+                                                   int(pd.util.hash_pandas_object(scaled[tr]).sum())))
     imp = pd.DataFrame({"Feature": FEATS,
                         "Training importance (impurity)": rf.feature_importances_,
                         "Test-year importance (permutation)": perm}).sort_values("Test-year importance (permutation)")
@@ -602,14 +720,15 @@ elif page == "Country backtest":
     mname = c2.selectbox("Model", list(res), index=list(res).index("Random Forest"))
     model = res[mname]["model"]
 
-    d = df[(df["Country Name"] == country) & labeled].copy()
+    d = df[(df["Country Name"] == country) & df["Next Category"].notna()].copy()
     if d.empty:
         st.info("No labelled years for this country.")
         st.stop()
     d["Predicted"] = model.predict(scaled.loc[d.index])
     d["Actual"] = d["Next Category"]
     d["Target year"] = d["Year"] + 1
-    d["Period"] = np.where(d["Year"] > train_end, "Test (unseen)", "Training (in-sample)")
+    unseen = (d["Year"] > train_end) | (score_only and country in new_countries)
+    d["Period"] = np.where(unseen, "Test (unseen)", "Training (in-sample)")
     d["Correct"] = d["Predicted"] == d["Actual"]
     t = d[d["Period"] == "Test (unseen)"]
 
@@ -625,8 +744,9 @@ elif page == "Country backtest":
                              name="Predicted (green = correct, red = wrong)",
                              marker=dict(symbol="x", size=12, line=dict(width=2),
                                          color=d["Correct"].map({True: COLORS["Stable"], False: COLORS["Unstable"]}))))
-    fig.add_vline(x=train_end + 1.5, line_dash="dash", line_color="grey",
-                  annotation_text="test period", annotation_position="top right")
+    if not (score_only and country in new_countries):
+        fig.add_vline(x=train_end + 1.5, line_dash="dash", line_color="grey",
+                      annotation_text="test period", annotation_position="top right")
     fig.update_yaxes(categoryorder="array", categoryarray=CATS)
     fig.update_layout(title=f"{country}: actual vs predicted stability category", xaxis_title="Year predicted")
     st.plotly_chart(style_cat(fig), width="stretch")
@@ -671,10 +791,10 @@ elif page == "Forecast & what-if":
         cols = st.columns(2)
         vals = {}
         for i, f in enumerate(FEATS):
-            lo, hi = df[f].quantile([0.01, 0.99])
+            lo, hi = ref[f].quantile([0.01, 0.99])
             if hi <= lo:
                 hi = lo + 1.0
-            vals[f] = cols[i % 2].slider(f, float(lo), float(hi), float(df[f].median()))
+            vals[f] = cols[i % 2].slider(f, float(lo), float(hi), float(ref[f].median()))
         x = pd.DataFrame([vals])[FEATS]
         xs = pd.DataFrame(scaler.transform(x), columns=FEATS)
         esi = float((xs.iloc[0] * pd.Series(active_w)[FEATS]).sum())
@@ -693,7 +813,7 @@ elif page == "Clusters":
     header("Clusters of similar economies", "Unsupervised grouping of country-years by their indicators.")
     st.caption("Unsupervised K-Means on the scaled indicators (no stability labels used).")
     k = st.slider("Number of clusters", 2, 8, 5)
-    labels, sil, xy = cluster(scaled, k)
+    labels, sil, xy = cluster(scaled, k, tuple(is_ref))
     st.metric("Silhouette score", f"{sil:.3f}", help="Closer to 1 = better separated clusters.")
     plot = df[["Country Name", "Year", "ESI", "Category"]].copy()
     plot["Cluster"] = labels.astype(str)
@@ -706,6 +826,66 @@ elif page == "Clusters":
     prof.insert(0, "Country-years", pd.Series(labels).value_counts().sort_index())
     st.markdown("**Cluster profiles (average raw values)**")
     st.dataframe(prof, width="stretch")
+
+elif page == "New country":
+    header("New country", "How the uploaded data compares with the existing countries.")
+    if score_only:
+        st.info("**Score only:** rated with the existing scaling, cut-offs and models. "
+                "Other countries' scores and categories are unchanged.")
+    else:
+        st.info(f"**Used for training:** scaling and cut-offs were recalculated and the models retrained. "
+                f"Evaluation models learn from years up to {train_end}; later years stay as test data. "
+                "The forecasting model learns from every labelled year.")
+    country = st.selectbox("Country", new_countries)
+    d = df[df["Country Name"] == country]
+    last = d.iloc[-1]
+    year = int(last["Year"])
+    others = df[(df["Year"] == year) & ~df["Country Name"].isin(new_countries)]
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(f"ESI, {year}", f"{last['ESI']:.3f}")
+    k2.metric("Category", last["Category"])
+    k3.metric("Rank", f"{int((others['ESI'] > last['ESI']).sum()) + 1} of {len(others) + 1}" if len(others) else "–",
+              help="Against the existing countries in the same year.")
+    if df.loc[labeled, "Next Category"].nunique() >= 2:
+        rf = final_forest(scaled[labeled], df.loc[labeled, "Next Category"])
+        p = pd.Series(rf.predict_proba(scaled.loc[[d.index[-1]]])[0], index=rf.classes_)
+        k4.metric(f"Forecast for {year + 1}", p.idxmax(), f"{p.max():.0%} confidence",
+                  delta_arrow="off", delta_color="off")
+
+    lines = pd.concat([d[["Year", "ESI"]].assign(Series=country),
+                       ref[~ref["Country Name"].isin(new_countries)].groupby("Year")["ESI"].mean()
+                       .reset_index().assign(Series="Existing countries, average")])
+    st.plotly_chart(style_cat(px.line(lines, x="Year", y="ESI", color="Series", markers=True,
+                                      title="ESI history")), width="stretch")
+
+    outside = [f for f in FEATS if ((scaled.loc[d.index, f] < -1e-9) | (scaled.loc[d.index, f] > 1 + 1e-9)).any()]
+    if outside:
+        st.warning(f"Outside the range the scaling was fitted on: {', '.join(outside)}. "
+                   "Treat the score and forecast with extra caution.")
+    st.dataframe(d[["Year"] + FEATS + ["ESI", "Category"]].round(3), width="stretch", hide_index=True)
+
+    if not score_only:
+        st.subheader("What changed for the existing countries")
+        before = build_index(base_panel, train_end, strict, tuple(active_w[f] for f in FEATS),
+                             (True,) * len(base_panel))[0]
+        cols = ["Country Name", "Year", "ESI", "Category"]
+        both = before[cols].merge(df[cols], on=["Country Name", "Year"], suffixes=(" before", " after"))
+        moved = both[both["Category before"] != both["Category after"]]
+        m1, m2 = st.columns(2)
+        m1.metric("Country-years that changed category", f"{len(moved)} of {len(both)}")
+        m2.metric("Largest change in ESI", f"{(both['ESI after'] - both['ESI before']).abs().max():.4f}")
+        if len(moved):
+            st.dataframe(moved.round(4), width="stretch", hide_index=True)
+
+    st.subheader("Keep this country permanently")
+    if upload is None and "Series Name" not in raw.columns:
+        st.write("This upload lasts for your session only. Download the combined file, replace the CSV "
+                 "in the GitHub repository with it (same file name), and redeploy.")
+        file_name = os.path.basename(DEFAULT_CSV)
+        st.download_button("Download combined dataset", combined_csv(raw, new_rows), file_name, "text/csv")
+    else:
+        st.write("The combined download is available when the project's own country-year CSV is loaded.")
 
 else:  # Methodology
     header("Methodology", "How the index, categories and models are built. Project by Musa Khan · Problem Solving With Data Science")
