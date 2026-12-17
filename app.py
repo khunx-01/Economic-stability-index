@@ -6,6 +6,7 @@ one row per country and year), or lets you upload it from the sidebar.
 The older World Bank wide format (Country Name, Series Name, one column per year) also works.
 """
 import glob
+import html
 import os
 import re
 
@@ -20,11 +21,37 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (accuracy_score, classification_report,
                              confusion_matrix, silhouette_score)
+from sklearn.inspection import permutation_importance
 from sklearn.naive_bayes import GaussianNB
 from sklearn.preprocessing import MinMaxScaler
 from sklearn.tree import DecisionTreeClassifier
 
 st.set_page_config(page_title="Economic Stability Index", page_icon="📊", layout="wide")
+px.defaults.color_discrete_sequence = ["#1f7a8c", "#e6a23c", "#7b5ea7", "#d64545", "#2e9e6b", "#3b82c4", "#e07a9b", "#6c757d"]
+
+st.markdown("""
+<style>
+.block-container {padding-top: 1.5rem;}
+.hero {background: linear-gradient(120deg, #0f4c5c 0%, #2a7f9e 55%, #4cb5a0 100%); border-radius: 16px;
+       padding: 1.3rem 1.7rem; margin: 0 0 1.2rem 0; box-shadow: 0 4px 14px rgba(15,76,92,.25);}
+.hero-title {font-size: 2rem; font-weight: 700; color: #ffffff; line-height: 1.2;}
+.hero-sub {color: rgba(255,255,255,.92); font-size: 1rem; margin-top: .35rem;}
+[data-testid="stMetric"] {background: rgba(127,127,127,.07); border: 1px solid rgba(127,127,127,.18);
+       border-left: 5px solid #1f7a8c; border-radius: 12px; padding: .7rem 1rem;}
+[data-testid="stColumn"]:nth-child(2) [data-testid="stMetric"], [data-testid="column"]:nth-child(2) [data-testid="stMetric"] {border-left-color: #3b82c4;}
+[data-testid="stColumn"]:nth-child(3) [data-testid="stMetric"], [data-testid="column"]:nth-child(3) [data-testid="stMetric"] {border-left-color: #e6a23c;}
+[data-testid="stColumn"]:nth-child(4) [data-testid="stMetric"], [data-testid="column"]:nth-child(4) [data-testid="stMetric"] {border-left-color: #7b5ea7;}
+.catcard {border-left: 6px solid; border-radius: 10px; padding: .6rem .9rem; background: rgba(127,127,127,.07);}
+.catcard span {opacity: .75; font-size: .9rem;}
+div.stButton > button {border-radius: 10px; border: 1px solid rgba(31,122,140,.55); font-weight: 600;}
+div.stButton > button:hover {border-color: #1f7a8c; color: #1f7a8c; transform: translateY(-1px);}
+</style>
+""", unsafe_allow_html=True)
+
+
+def header(title, subtitle=""):
+    st.markdown(f'<div class="hero"><div class="hero-title">{html.escape(title)}</div>'
+                f'<div class="hero-sub">{html.escape(subtitle)}</div></div>', unsafe_allow_html=True)
 
 
 
@@ -174,6 +201,13 @@ def run_models(X_tr, y_tr, X_te, y_te):
     return out
 
 
+@st.cache_data(show_spinner="Measuring test-year importance…")
+def perm_importance(_model, X_te, y_te, key):
+    """Accuracy drop when each feature is shuffled on the unseen test years (key only controls caching)."""
+    r = permutation_importance(_model, X_te, y_te, n_repeats=10, random_state=42, scoring="accuracy")
+    return r.importances_mean
+
+
 @st.cache_data(show_spinner="Training forecasting model…")
 def final_forest(X, y):
     return make_models()["Random Forest"].fit(X, y)
@@ -216,9 +250,19 @@ except Exception as e:  # noqa: BLE001
 y0, y1 = int(panel["Year"].min()), int(panel["Year"].max())
 default_end = 2018 if y0 + 3 <= 2018 <= y1 - 2 else max(y0 + 3, y1 - 6)
 
-page = st.sidebar.radio("Page", ["Overview", "Country explorer", "Rankings & crises",
-                                 "Model performance", "Country backtest", "Forecast & what-if",
-                                 "Clusters", "Methodology"])
+PAGES = {
+    "🏠 Overview": "Overview", "🌍 Country explorer": "Country explorer",
+    "📋 Country report card": "Country report card", "🏆 Rankings & crises": "Rankings & crises",
+    "🤖 Model performance": "Model performance", "🔁 Country backtest": "Country backtest",
+    "🔮 Forecast & what-if": "Forecast & what-if", "🧩 Clusters": "Clusters", "📘 Methodology": "Methodology",
+}
+
+
+def go_to(label):
+    st.session_state["page_choice"] = label
+
+
+page = PAGES[st.sidebar.radio("Page", list(PAGES), key="page_choice")]
 st.sidebar.markdown("**Settings**")
 train_end = st.sidebar.slider("Last training year", y0 + 3, y1 - 2, default_end,
                               help="Years after this are used for testing.")
@@ -251,6 +295,8 @@ tr = labeled & (df["Year"] <= train_end)
 te = labeled & (df["Year"] > train_end)
 
 st.sidebar.caption(f"{df['Country Name'].nunique()} countries · {y0}–{y1} · {len(df):,} country-years")
+st.sidebar.divider()
+st.sidebar.caption("Built by Musa Khan · Problem Solving With Data Science")
 
 
 def get_results():
@@ -270,9 +316,9 @@ def style_cat(fig):
 # Pages
 # ----------------------------------------------------------------------------
 if page == "Overview":
-    st.title("Economic Stability Index")
-    st.caption("Eight macroeconomic indicators combined into one score, grouped into three stability "
-               "categories, and used to forecast next year's category.")
+    header("Economic Stability Index",
+           "Eight macroeconomic indicators combined into one score, grouped into three stability "
+           "categories, and used to forecast next year's category.")
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Countries", df["Country Name"].nunique())
@@ -280,13 +326,48 @@ if page == "Overview":
     c3.metric("Training / test rows", f"{tr.sum():,} / {te.sum():,}")
     c4.metric("Tercile cut-offs", f"{cuts[0]:.3f} · {cuts[1]:.3f}")
 
+    st.markdown("##### Jump to")
+    nav = st.columns(4)
+    for col, (text, target) in zip(nav, [("🌍 Explore a country", "🌍 Country explorer"),
+                                         ("📋 Open a report card", "📋 Country report card"),
+                                         ("🤖 See model results", "🤖 Model performance"),
+                                         ("🔮 Try the what-if tool", "🔮 Forecast & what-if")]):
+        col.button(text, on_click=go_to, args=(target,), width="stretch", key="nav_" + target)
+
+    legend = st.columns(3)
+    rules = {"Unstable": f"ESI ≤ {cuts[0]:.3f}", "Moderately Stable": f"{cuts[0]:.3f} < ESI ≤ {cuts[1]:.3f}",
+             "Stable": f"ESI > {cuts[1]:.3f}"}
+    for col, cat in zip(legend, CATS):
+        col.markdown(f'<div class="catcard" style="border-color:{COLORS[cat]}"><b>{cat}</b><br>'
+                     f'<span>{rules[cat]}</span></div>', unsafe_allow_html=True)
+    st.write("")
+
     yr = st.slider("Year", y0, y1, y1)
+    view = st.segmented_control("Colour the map by", ["ESI score", "Stability category"],
+                                default="ESI score") or "ESI score"
     d = df[df["Year"] == yr]
+    prev = df[df["Year"] == yr - 1]
+
+    best, worst = d.loc[d["ESI"].idxmax()], d.loc[d["ESI"].idxmin()]
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(f"Average ESI, {yr}", f"{d['ESI'].mean():.3f}",
+              f"{d['ESI'].mean() - prev['ESI'].mean():+.3f} vs {yr - 1}" if len(prev) else None)
+    k2.metric("Most stable", best["Country Name"], f"ESI {best['ESI']:.2f}", delta_arrow="off")
+    k3.metric("Least stable", worst["Country Name"], f"ESI {worst['ESI']:.2f}", delta_color="inverse", delta_arrow="off")
+    k4.metric("Rated Stable", f"{(d['Category'] == 'Stable').sum()} of {len(d)}")
+
     left, right = st.columns([2, 1])
-    fig = px.choropleth(d, locations="Country Name", locationmode="country names", color="ESI",
-                        hover_name="Country Name", hover_data={"Category": True, "ESI": ":.3f"},
-                        color_continuous_scale="RdYlGn", title=f"ESI by country, {yr}")
-    fig.update_layout(margin=dict(l=0, r=0, t=40, b=0), coloraxis_colorbar_title="ESI")
+    if view == "ESI score":
+        fig = px.choropleth(d, locations="Country Name", locationmode="country names", color="ESI",
+                            hover_name="Country Name", hover_data={"Category": True, "ESI": ":.3f"},
+                            color_continuous_scale="RdYlGn", title=f"ESI by country, {yr}")
+        fig.update_layout(coloraxis_colorbar_title="ESI")
+    else:
+        fig = px.choropleth(d, locations="Country Name", locationmode="country names", color="Category",
+                            hover_name="Country Name", hover_data={"ESI": ":.3f"},
+                            color_discrete_map=COLORS, category_orders={"Category": CATS},
+                            title=f"Stability category by country, {yr}")
+    fig.update_layout(margin=dict(l=0, r=0, t=40, b=0))
     left.plotly_chart(fig, width="stretch")
     counts = d["Category"].value_counts().reindex(CATS).fillna(0).reset_index()
     counts.columns = ["Category", "Countries"]
@@ -295,12 +376,33 @@ if page == "Overview":
     right.plotly_chart(style_cat(fig).update_layout(showlegend=False), width="stretch")
     st.caption("Map matches World Bank country names to the map's names; a few territories may not appear.")
 
+    st.subheader("Biggest movers")
+    if len(prev):
+        chg = (d.set_index("Country Name")["ESI"] - prev.set_index("Country Name")["ESI"]).dropna().sort_values()
+        up = chg.tail(5)[::-1].reset_index()
+        down = chg.head(5).reset_index()
+        up.columns = down.columns = ["Country", "Change in ESI"]
+        m1, m2 = st.columns(2)
+        f_up = px.bar(up, x="Change in ESI", y="Country", orientation="h", title=f"Biggest improvements, {yr - 1} → {yr}",
+                      color_discrete_sequence=[COLORS["Stable"]])
+        f_down = px.bar(down, x="Change in ESI", y="Country", orientation="h", title=f"Biggest declines, {yr - 1} → {yr}",
+                        color_discrete_sequence=[COLORS["Unstable"]])
+        f_up.update_yaxes(autorange="reversed")
+        m1.plotly_chart(style_cat(f_up), width="stretch")
+        m2.plotly_chart(style_cat(f_down), width="stretch")
+    else:
+        st.info("Pick a later year to see how countries moved.")
+
     avg = df.groupby("Year")["ESI"].mean().reset_index()
-    st.plotly_chart(style_cat(px.line(avg, x="Year", y="ESI", markers=True, title="Average ESI across all countries")),
-                    width="stretch")
+    fig = style_cat(px.line(avg, x="Year", y="ESI", markers=True, title="Average ESI across all countries"))
+    for s0, e0, label in CRISES:
+        if s0 <= y1 and e0 >= y0:
+            fig.add_vrect(x0=s0 - 0.5, x1=e0 + 0.5, fillcolor="grey", opacity=0.15, line_width=0,
+                          annotation_text=label, annotation_position="top left")
+    st.plotly_chart(fig, width="stretch")
 
 elif page == "Country explorer":
-    st.title("Country explorer")
+    header("Country explorer", "Compare economies over time and see what drives each score.")
     countries = sorted(df["Country Name"].unique())
     default = ["Pakistan"] if "Pakistan" in countries else countries[:1]
     chosen = st.multiselect("Countries", countries, default=default)
@@ -332,8 +434,86 @@ elif page == "Country explorer":
     with st.expander("Data table"):
         st.dataframe(d[["Country Name", "Year"] + FEATS + ["ESI", "Category"]].round(3), width="stretch")
 
+elif page == "Country report card":
+    header("Country report card", "One economy at a glance: where it stands, what drives it and what comes next.")
+    countries = sorted(df["Country Name"].unique())
+    r1, r2, r3 = st.columns(3)
+    country = r1.selectbox("Country", countries)
+    other = r2.selectbox("Compare with (optional)", ["None"] + [c for c in countries if c != country])
+    yr = r3.slider("Year", y0, y1, y1)
+
+    d = df[df["Country Name"] == country]
+    row = d[d["Year"] == yr]
+    if row.empty:
+        st.info("No data for this country in that year.")
+        st.stop()
+    row = row.iloc[0]
+    year_df = df[df["Year"] == yr]
+    rank = int((year_df["ESI"] > row["ESI"]).sum()) + 1
+    past = d[d["Year"] == max(y0, yr - 5)]
+    change = float(row["ESI"] - past["ESI"].iloc[0]) if len(past) else None
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("ESI", f"{row['ESI']:.3f}", f"{change:+.3f} vs 5 years earlier" if change is not None else None)
+    k2.metric("Rank", f"{rank} of {len(year_df)}")
+    k3.metric("Category", row["Category"])
+    k4.metric("Years rated Stable", f"{(d['Category'] == 'Stable').sum()} of {len(d)}")
+
+    left, right = st.columns(2)
+    theta = FEATS + [FEATS[0]]
+    med = scaled.loc[year_df.index, FEATS].median().tolist()
+    mine = scaled.loc[row.name, FEATS].tolist()
+    radar = go.Figure()
+    radar.add_trace(go.Scatterpolar(r=med + [med[0]], theta=theta, name="Global median", fill="toself",
+                                    line=dict(color="#9aa5b1", dash="dot"), opacity=0.35))
+    radar.add_trace(go.Scatterpolar(r=mine + [mine[0]], theta=theta, name=country, fill="toself",
+                                    line=dict(color="#1f7a8c"), opacity=0.7))
+    if other != "None":
+        orow = df[(df["Country Name"] == other) & (df["Year"] == yr)]
+        if len(orow):
+            ov = scaled.loc[orow.index[0], FEATS].tolist()
+            radar.add_trace(go.Scatterpolar(r=ov + [ov[0]], theta=theta, name=other, fill="toself",
+                                            line=dict(color="#e6a23c"), opacity=0.55))
+    radar.update_layout(polar=dict(radialaxis=dict(range=[0, 1])), title=f"Indicator profile, {yr} (scaled 0–1)")
+    left.plotly_chart(style_cat(radar), width="stretch")
+
+    cb = contrib.loc[row.name, FEATS].sort_values().reset_index()
+    cb.columns = ["Indicator", "Contribution"]
+    cb["Effect"] = np.where(cb["Contribution"] >= 0, "Raises ESI", "Lowers ESI")
+    fig = px.bar(cb, x="Contribution", y="Indicator", orientation="h", color="Effect",
+                 color_discrete_map={"Raises ESI": COLORS["Stable"], "Lowers ESI": COLORS["Unstable"]},
+                 title="What lifts and what drags the score")
+    right.plotly_chart(style_cat(fig), width="stretch")
+    st.caption("Radar: each indicator scaled 0–1 across all countries. For indicators with a negative weight "
+               "(inflation, unemployment, real interest rate, volatility) a larger value means a weaker position.")
+
+    pieces = [d[["Year", "ESI"]].assign(Series=country)]
+    if other != "None":
+        pieces.append(df[df["Country Name"] == other][["Year", "ESI"]].assign(Series=other))
+    pieces.append(df.groupby("Year")["ESI"].mean().reset_index().assign(Series="Global average"))
+    fig = px.line(pd.concat(pieces), x="Year", y="ESI", color="Series", markers=True, title="ESI over time")
+    fig.add_vline(x=yr, line_dash="dash", line_color="grey")
+    st.plotly_chart(style_cat(fig), width="stretch")
+
+    last = d[d["Year"] == d["Year"].max()]
+    if df.loc[labeled, "Next Category"].nunique() >= 2 and len(last):
+        rf = final_forest(scaled[labeled], df.loc[labeled, "Next Category"])
+        p = pd.Series(rf.predict_proba(scaled.loc[last.index])[0], index=rf.classes_).reindex(CATS).fillna(0)
+        st.subheader(f"Forecast for {int(last['Year'].iloc[0]) + 1}")
+        f1, f2 = st.columns([1, 2])
+        f1.metric("Predicted category", p.idxmax(), f"{p.max():.0%} confidence", delta_arrow="off", delta_color="off")
+        fig = px.bar(p.reset_index().rename(columns={"index": "Category", 0: "Probability"}), x="Category",
+                     y="Probability", color="Category", color_discrete_map=COLORS, title="Probability of each category")
+        fig.update_yaxes(range=[0, 1])
+        f2.plotly_chart(style_cat(fig).update_layout(showlegend=False), width="stretch")
+
+    with st.expander("Raw indicator values"):
+        raw_tbl = pd.DataFrame({"Indicator": FEATS, country: row[FEATS].astype(float).round(2).values,
+                                "Global median": year_df[FEATS].median().round(2).values})
+        st.dataframe(raw_tbl, width="stretch", hide_index=True)
+
 elif page == "Rankings & crises":
-    st.title("Rankings & crisis periods")
+    header("Rankings & crisis periods", "Who is most and least stable, and how the world moved through 2008 and 2020.")
     r1, r2 = st.columns([1, 2])
     span = r1.slider("Years to average", y0, y1, (y0, y1))
     max_n = max(4, df["Country Name"].nunique() // 2)
@@ -369,7 +549,7 @@ elif page == "Rankings & crises":
                            "esi_output.csv", "text/csv")
 
 elif page == "Model performance":
-    st.title("Model performance")
+    header("Model performance", "How well each model predicts next year's stability category.")
     st.caption(f"Trained on {y0}–{train_end}, tested on {train_end + 1}–{y1}. "
                "Task: predict next year's stability category from this year's indicators.")
     res = get_results()
@@ -390,7 +570,7 @@ elif page == "Model performance":
     st.info("Categories are built from ESI, and ESI is a fixed formula of the same indicators the models see. "
             "Compare each model with the *same category as this year* baseline: a model only adds value if it beats it.")
 
-    pick = st.selectbox("Inspect a model", list(res))
+    pick = st.segmented_control("Inspect a model", list(res), default="Random Forest") or "Random Forest"
     c1, c2 = st.columns(2)
     c1.markdown("**Classification report**")
     c1.dataframe(res[pick]["report"].round(3), width="stretch")
@@ -399,13 +579,20 @@ elif page == "Model performance":
     c2.plotly_chart(style_cat(fig), width="stretch")
 
     rf = res["Random Forest"]["model"]
-    imp = pd.DataFrame({"Feature": FEATS, "Importance": rf.feature_importances_}).sort_values("Importance")
-    st.plotly_chart(style_cat(px.bar(imp, x="Importance", y="Feature", orientation="h",
-                                     title="Random Forest feature importance")), width="stretch")
-    st.caption("Importance shows what the model relies on, not what causes stability.")
+    perm = perm_importance(rf, scaled[te], y_te, (train_end, strict, tuple(active_w.values())))
+    imp = pd.DataFrame({"Feature": FEATS,
+                        "Training importance (impurity)": rf.feature_importances_,
+                        "Test-year importance (permutation)": perm}).sort_values("Test-year importance (permutation)")
+    fig = px.bar(imp.melt("Feature", var_name="Measure", value_name="Importance"), x="Importance", y="Feature",
+                 color="Measure", barmode="group", orientation="h", title="Random Forest feature importance",
+                 color_discrete_sequence=["#1f7a8c", "#e6a23c"])
+    st.plotly_chart(style_cat(fig), width="stretch")
+    st.caption("Training importance shows what the forest used while learning. Test-year importance is how much accuracy "
+               "drops when a feature is shuffled on years the model never saw; near zero means it adds nothing out of "
+               "sample. Importance describes prediction, not causes of stability.")
 
 elif page == "Country backtest":
-    st.title("Country backtest")
+    header("Country backtest", "Predictions versus reality, country by country.")
     st.caption("For each year, the category the model predicted a year earlier versus what actually happened.")
     res = get_results()
     countries = sorted(df["Country Name"].unique())
@@ -452,7 +639,7 @@ elif page == "Country backtest":
                        f"backtest_{country}.csv", "text/csv")
 
 elif page == "Forecast & what-if":
-    st.title("Forecast & what-if")
+    header("Forecast & what-if", "Next year's outlook for every country, and a scenario simulator.")
     if df.loc[labeled, "Next Category"].nunique() < 2:
         st.warning("Not enough labelled data to train a forecasting model.")
         st.stop()
@@ -467,7 +654,7 @@ elif page == "Forecast & what-if":
             "Current category": latest["Category"],
             "Forecast (next year)": proba.idxmax(axis=1), "Confidence": proba.max(axis=1).round(2),
         }).sort_values("ESI", ascending=False)
-        pick = st.multiselect("Filter forecast", CATS, default=CATS)
+        pick = st.pills("Filter forecast", CATS, selection_mode="multi", default=CATS) or []
         out = out[out["Forecast (next year)"].isin(pick)]
         st.dataframe(out, width="stretch", hide_index=True)
         st.download_button("Download forecast (CSV)", out.to_csv(index=False).encode(),
@@ -503,7 +690,7 @@ elif page == "Forecast & what-if":
         st.plotly_chart(style_cat(fig).update_layout(showlegend=False), width="stretch")
 
 elif page == "Clusters":
-    st.title("Clusters of similar economies")
+    header("Clusters of similar economies", "Unsupervised grouping of country-years by their indicators.")
     st.caption("Unsupervised K-Means on the scaled indicators (no stability labels used).")
     k = st.slider("Number of clusters", 2, 8, 5)
     labels, sil, xy = cluster(scaled, k)
@@ -521,8 +708,7 @@ elif page == "Clusters":
     st.dataframe(prof, width="stretch")
 
 else:  # Methodology
-    st.title("Methodology")
-    st.caption("Project by Musa Khan · Problem Solving With Data Science")
+    header("Methodology", "How the index, categories and models are built. Project by Musa Khan · Problem Solving With Data Science")
 
     st.markdown(f"""
 **Goal.** Combine several macroeconomic indicators into one comparable score, the Economic Stability Index (ESI),
